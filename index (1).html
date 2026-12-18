@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand Tracker // Access Granted</title>
+<style>
+  :root { --g:#39ff6a; --bg:#04120a; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--g);
+         font-family:"Courier New",monospace; display:flex; flex-direction:column;
+         align-items:center; padding:16px; }
+  h1 { margin:0 0 4px; font-size:1.2rem; letter-spacing:4px; text-shadow:0 0 10px var(--g); }
+  p  { margin:0 0 12px; font-size:.85rem; opacity:.8; text-align:center; }
+  #wrap { position:relative; width:100%; max-width:960px; border:2px solid var(--g);
+          box-shadow:0 0 28px rgba(57,255,106,.4); }
+  canvas { width:100%; display:block; background:#000; }
+  #start { position:absolute; inset:0; margin:auto; width:240px; height:56px;
+           background:transparent; color:var(--g); border:2px solid var(--g);
+           font:bold 1.1rem "Courier New",monospace; letter-spacing:3px; cursor:pointer;
+           box-shadow:0 0 18px rgba(57,255,106,.5); }
+  #start:hover { background:var(--g); color:#000; }
+</style>
+</head>
+<body>
+  <h1>HAND TRACKER</h1>
+  <p>Pinch thumb + index finger over a block to grab it. Drag it around.</p>
+  <div id="wrap">
+    <canvas id="c" width="1280" height="720"></canvas>
+    <button id="start">[ START SCAN ]</button>
+  </div>
+
+  <!-- MediaPipe Hands (runs fully in the browser, no install) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const G = "#39ff6a";
+const W = 1280, H = 720;
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const video = document.createElement("video");
+
+// Blocks you can grab
+const labels = ["DATA","KEY","FILE","NODE","CORE","AI"];
+const blocks = labels.map((label, i) => ({
+  label, x: 160 + i * 180, y: 560 - (i % 2) * 120, size: 100
+}));
+
+const pinching = {};   // per-hand pinch state
+const held = {};       // per-hand held block
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+const hands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`
+});
+hands.setOptions({
+  maxNumHands: 2, modelComplexity: 1,
+  minDetectionConfidence: 0.7, minTrackingConfidence: 0.6
+});
+hands.onResults(draw);
+
+function draw(results) {
+  // 1. webcam frame, mirrored, tinted green
+  ctx.save();
+  ctx.translate(W, 0); ctx.scale(-1, 1);
+  ctx.drawImage(results.image, 0, 0, W, H);
+  ctx.restore();
+  ctx.globalCompositeOperation = "multiply";
+  ctx.fillStyle = "#20ff60"; ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = "rgba(0,18,6,0.35)"; ctx.fillRect(0, 0, W, H);
+
+  // 2. scan line
+  const sy = (performance.now() / 6) % H;
+  ctx.fillStyle = "rgba(57,255,106,0.25)"; ctx.fillRect(0, sy - 14, W, 28);
+  ctx.fillStyle = G; ctx.fillRect(0, sy, W, 2);
+
+  // 3. hands
+  const found = results.multiHandLandmarks || [];
+  found.forEach((lm, i) => {
+    const pts = lm.map(p => ({ x: (1 - p.x) * W, y: p.y * H }));
+
+    ctx.strokeStyle = G; ctx.lineWidth = 3;
+    ctx.shadowColor = G; ctx.shadowBlur = 12;
+    for (const [a, b] of HAND_CONNECTIONS) {
+      ctx.beginPath(); ctx.moveTo(pts[a].x, pts[a].y); ctx.lineTo(pts[b].x, pts[b].y); ctx.stroke();
+    }
+    ctx.fillStyle = G;
+    pts.forEach(p => { ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, 7); ctx.fill(); });
+    ctx.shadowBlur = 0;
+
+    // fingertip boxes (like the scanner image)
+    ctx.lineWidth = 2;
+    [4, 8, 12, 16, 20].forEach(t => ctx.strokeRect(pts[t].x - 22, pts[t].y - 22, 44, 44));
+
+    // pinch detection (thumb tip 4 + index tip 8), scaled by palm size
+    const palm = dist(pts[0], pts[9]);
+    const ratio = dist(pts[4], pts[8]) / palm;
+    if (ratio < 0.25) pinching[i] = true;
+    else if (ratio > 0.35) pinching[i] = false;
+
+    const pin = { x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 };
+
+    if (pinching[i]) {
+      if (!held[i]) {
+        let best = null, bd = 120;
+        blocks.forEach(b => {
+          const d = dist(pin, { x: b.x + b.size / 2, y: b.y + b.size / 2 });
+          if (d < bd) { bd = d; best = b; }
+        });
+        held[i] = best;
+      }
+      if (held[i]) { held[i].x = pin.x - held[i].size / 2; held[i].y = pin.y - held[i].size / 2; }
+      ctx.beginPath(); ctx.arc(pin.x, pin.y, 16, 0, 7); ctx.stroke();
+    } else {
+      held[i] = null;
+    }
+  });
+  // reset state for hands that left the frame
+  for (let i = found.length; i < 2; i++) { pinching[i] = false; held[i] = null; }
+
+  // 4. blocks
+  blocks.forEach(b => {
+    const isHeld = Object.values(held).includes(b);
+    ctx.shadowColor = G; ctx.shadowBlur = isHeld ? 30 : 8;
+    ctx.fillStyle = isHeld ? "rgba(57,255,106,0.55)" : "rgba(57,255,106,0.15)";
+    ctx.fillRect(b.x, b.y, b.size, b.size);
+    ctx.strokeStyle = G; ctx.lineWidth = 3; ctx.strokeRect(b.x, b.y, b.size, b.size);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = isHeld ? "#00140a" : G;
+    ctx.font = "bold 22px 'Courier New'"; ctx.textAlign = "center";
+    ctx.fillText(b.label, b.x + b.size / 2, b.y + b.size / 2 + 8);
+  });
+
+  // 5. HUD
+  ctx.textAlign = "left"; ctx.fillStyle = G; ctx.font = "20px 'Courier New'";
+  ctx.fillText(`HANDS DETECTED: ${found.length}`, 24, 38);
+
+  const ok = found.length > 0;
+  const text = ok ? "ACCESS GRANTED" : "SCANNING...";
+  ctx.strokeStyle = G; ctx.lineWidth = 4;
+  ctx.fillStyle = "rgba(0,20,8,0.7)"; ctx.fillRect(240, H - 110, 800, 80);
+  ctx.strokeRect(240, H - 110, 800, 80);
+  ctx.fillStyle = G; ctx.font = "bold 52px 'Courier New'"; ctx.textAlign = "center";
+  ctx.shadowColor = G; ctx.shadowBlur = 14;
+  ctx.fillText(text, W / 2, H - 52);
+  ctx.shadowBlur = 0;
+}
+
+document.getElementById("start").onclick = e => {
+  e.target.remove();
+  new Camera(video, {
+    onFrame: async () => { await hands.send({ image: video }); },
+    width: W, height: H
+  }).start();
+};
+</script>
+</body>
+</html>
